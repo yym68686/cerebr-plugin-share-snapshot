@@ -1,0 +1,36 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-cerebr_snapshot_share}
+      POSTGRES_USER: ${POSTGRES_USER:-cerebr}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-cerebr}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+
+  app:
+    build:
+      context: .
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+    ports:
+      - "${PORT:-3000}:3000"
+    environment:
+      HOST: 0.0.0.0
+      PORT: 3000
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-http://localhost:3000}
+      ALLOW_ANON_UPLOADS: ${ALLOW_ANON_UPLOADS:-true}
+      UPLOAD_TOKEN: ${UPLOAD_TOKEN:-}
+      MAX_BODY_BYTES: ${MAX_BODY_BYTES:-26214400}
+      DATABASE_URL: postgresql://${POSTGRES_USER:-cerebr}:${POSTGRES_PASSWORD:-cerebr}@postgres:5432/${POSTGRES_DB:-cerebr_snapshot_share}
+
+volumes:
+  postgres-data:
