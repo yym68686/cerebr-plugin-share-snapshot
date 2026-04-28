@@ -1,7 +1,5 @@
 import http from 'node:http';
 import crypto from 'node:crypto';
-import fs from 'node:fs/promises';
-import path from 'node:path';
 import { Pool } from 'pg';
 
 const HOST = normalizeString(process.env.HOST, '0.0.0.0');
@@ -13,18 +11,14 @@ const PUBLIC_BASE_URL = normalizeString(process.env.PUBLIC_BASE_URL).replace(/\/
 const DB_POOL_MAX = normalizePositiveInt(process.env.DB_POOL_MAX, 10);
 const DB_SSL = normalizeBoolean(process.env.DB_SSL, false);
 const POOL_CONFIG = resolvePoolConfig();
-const STORAGE_BACKEND = resolveStorageBackend();
-const FILE_DATA_DIR = path.resolve(
-    normalizeString(process.env.SNAPSHOT_DATA_DIR || process.env.DATA_DIR, './.data/snapshots')
-);
 const SHORT_ID_ALPHABET = '0123456789abcdefghijklmnopqrstuvwxyz';
 const SHORT_ID_LENGTH = 5;
 
-if (STORAGE_BACKEND === 'postgres' && !POOL_CONFIG) {
+if (!POOL_CONFIG) {
     throw new Error('DATABASE_URL or DB_* environment variables are required');
 }
 
-const pool = POOL_CONFIG ? new Pool(POOL_CONFIG) : null;
+const pool = new Pool(POOL_CONFIG);
 
 function normalizeString(value, fallback = '') {
     const normalized = String(value ?? '').trim();
@@ -54,19 +48,6 @@ function normalizeBoolean(value, fallback = false) {
         return false;
     }
     return fallback;
-}
-
-function resolveStorageBackend() {
-    const configuredBackend = normalizeString(
-        process.env.SNAPSHOT_STORAGE_BACKEND || process.env.STORAGE_BACKEND
-    ).toLowerCase();
-    if (configuredBackend === 'file') {
-        return 'file';
-    }
-    if (configuredBackend === 'postgres') {
-        return 'postgres';
-    }
-    return POOL_CONFIG ? 'postgres' : 'file';
 }
 
 function normalizeDatabaseUrl(value) {
@@ -342,66 +323,7 @@ function mapSnapshotRow(row = {}) {
     };
 }
 
-function mapSnapshotRecord(record = {}) {
-    return {
-        id: normalizeString(record.id),
-        filename: normalizeString(record.filename),
-        createdAt: normalizeString(record.createdAt),
-        bytes: Number(record.bytes) || 0,
-        deleteTokenHash: normalizeString(record.deleteTokenHash),
-        snapshot: normalizeSnapshotObject(record.snapshot),
-        html: typeof record.html === 'string'
-            ? record.html
-            : '',
-    };
-}
-
-async function ensureFileStorageDir() {
-    await fs.mkdir(FILE_DATA_DIR, {
-        recursive: true,
-    });
-}
-
-function getSnapshotFilePath(snapshotId) {
-    return path.join(FILE_DATA_DIR, `${snapshotId}.json`);
-}
-
-async function readFileSnapshotRecord(snapshotId) {
-    try {
-        const rawContent = await fs.readFile(getSnapshotFilePath(snapshotId), 'utf8');
-        return mapSnapshotRecord(JSON.parse(rawContent));
-    } catch (error) {
-        if (error?.code === 'ENOENT') {
-            return null;
-        }
-        throw error;
-    }
-}
-
-async function writeNewFileSnapshotRecord(record) {
-    await ensureFileStorageDir();
-    const filePath = getSnapshotFilePath(record.id);
-    let handle = null;
-    try {
-        handle = await fs.open(filePath, 'wx');
-        await handle.writeFile(JSON.stringify(record, null, 2));
-        return true;
-    } catch (error) {
-        if (error?.code === 'EEXIST') {
-            return false;
-        }
-        throw error;
-    } finally {
-        await handle?.close();
-    }
-}
-
-async function initStorage() {
-    if (STORAGE_BACKEND === 'file') {
-        await ensureFileStorageDir();
-        return;
-    }
-
+async function initDatabase() {
     await pool.query(`
         CREATE TABLE IF NOT EXISTS snapshots (
             id VARCHAR(32) PRIMARY KEY,
@@ -420,27 +342,11 @@ async function initStorage() {
     `);
 }
 
-async function checkStorageHealth() {
-    if (STORAGE_BACKEND === 'file') {
-        await ensureFileStorageDir();
-        await fs.access(FILE_DATA_DIR);
-        return;
-    }
-
+async function checkDatabaseHealth() {
     await pool.query('SELECT 1');
 }
 
 async function findSnapshotRecord(snapshotId, { includeHtml = false } = {}) {
-    if (STORAGE_BACKEND === 'file') {
-        const record = await readFileSnapshotRecord(snapshotId);
-        if (!record) {
-            return null;
-        }
-        return includeHtml
-            ? record
-            : sanitizeMetadataForResponse(record);
-    }
-
     const columns = includeHtml
         ? 'id, filename, created_at, bytes, delete_token_hash, snapshot, html'
         : 'id, filename, created_at, bytes, delete_token_hash, snapshot';
@@ -457,18 +363,6 @@ async function findSnapshotRecord(snapshotId, { includeHtml = false } = {}) {
 }
 
 async function deleteSnapshotRecord(snapshotId) {
-    if (STORAGE_BACKEND === 'file') {
-        try {
-            await fs.unlink(getSnapshotFilePath(snapshotId));
-            return true;
-        } catch (error) {
-            if (error?.code === 'ENOENT') {
-                return false;
-            }
-            throw error;
-        }
-    }
-
     const result = await pool.query(
         'DELETE FROM snapshots WHERE id = $1 RETURNING id',
         [snapshotId]
@@ -485,25 +379,6 @@ async function createSnapshotRecord({ filename, htmlContent, snapshot }) {
 
     for (let attempt = 0; attempt < 12; attempt += 1) {
         const snapshotId = generateId();
-        if (STORAGE_BACKEND === 'file') {
-            const created = await writeNewFileSnapshotRecord({
-                id: snapshotId,
-                filename,
-                createdAt,
-                bytes,
-                deleteTokenHash,
-                snapshot: normalizedSnapshot,
-                html: htmlContent,
-            });
-            if (!created) {
-                continue;
-            }
-            return {
-                id: snapshotId,
-                createdAt,
-                deleteToken,
-            };
-        }
 
         try {
             await pool.query(
@@ -739,10 +614,10 @@ const server = http.createServer(async (req, res) => {
         }
 
         if (req.method === 'GET' && pathname === '/healthz') {
-            await checkStorageHealth();
+            await checkDatabaseHealth();
             return json(res, 200, {
                 ok: true,
-                storageBackend: STORAGE_BACKEND,
+                storageBackend: 'postgres',
                 databaseConfigured: true,
                 allowAnonUploads: ALLOW_ANON_UPLOADS,
                 tokenConfigured: !!UPLOAD_TOKEN,
@@ -785,7 +660,7 @@ const server = http.createServer(async (req, res) => {
 let shuttingDown = false;
 
 async function closeResources() {
-    await pool?.end();
+    await pool.end();
 }
 
 function installShutdownHandler(signal) {
@@ -822,14 +697,11 @@ function installShutdownHandler(signal) {
 installShutdownHandler('SIGINT');
 installShutdownHandler('SIGTERM');
 
-await initStorage();
+await initDatabase();
 
 server.listen(PORT, HOST, () => {
     console.log(`[snapshot-share] listening on http://${HOST}:${PORT}`);
-    console.log(`[snapshot-share] storage backend: ${STORAGE_BACKEND}`);
+    console.log('[snapshot-share] storage backend: postgres');
     console.log(`[snapshot-share] database configured: ${POOL_CONFIG ? 'yes' : 'no'}`);
-    if (STORAGE_BACKEND === 'file') {
-        console.log(`[snapshot-share] file data dir: ${FILE_DATA_DIR}`);
-    }
     console.log(`[snapshot-share] anonymous uploads: ${ALLOW_ANON_UPLOADS ? 'enabled' : 'disabled'}`);
 });
